@@ -1,0 +1,10 @@
+{
+  "httpMethod": "GET",
+  "path": "/health",
+  "headers": {},
+  "requestContext": {
+    "authorizer": {}
+  },
+  "body": null,
+  "isBase64Encoded": false
+}

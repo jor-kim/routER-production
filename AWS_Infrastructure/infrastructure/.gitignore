@@ -1,0 +1,15 @@
+# Build artifacts
+.aws-sam/
+api/dist/
+api/node_modules/
+
+# Environment / secrets
+.env
+.env.local
+
+# SAM local
+samconfig.toml
+
+# OS
+.DS_Store
+Thumbs.db

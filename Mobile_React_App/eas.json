@@ -1,0 +1,38 @@
+{
+  "cli": {
+    "version": ">= 16.0.0",
+    "appVersionSource": "local"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_ROUTER_DEBUG_LOGS": "1"
+      }
+    },
+    "play-apk": {
+      "distribution": "store",
+      "env": {
+        "EXPO_PUBLIC_ROUTER_DEBUG_LOGS": "1"
+      },
+      "android": {
+        "buildType": "apk"
+      }
+    },
+    "play-aab": {
+      "autoIncrement": true,
+      "distribution": "store",
+      "env": {
+        "EXPO_PUBLIC_ROUTER_DEBUG_LOGS": "1"
+      }
+    },
+    "production": {
+      "autoIncrement": true,
+      "distribution": "store",
+      "env": {
+        "EXPO_PUBLIC_ROUTER_DEBUG_LOGS": "1"
+      }
+    }
+  }
+}

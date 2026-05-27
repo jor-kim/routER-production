@@ -1,0 +1,118 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ems-red: #c41e3a;
+  --ems-dark: #1a1a2e;
+  --safe-top: env(safe-area-inset-top);
+  --safe-bottom: env(safe-area-inset-bottom);
+}
+
+html {
+  -webkit-tap-highlight-color: transparent;
+  scrollbar-color: #cbd5e1 #f3f4f6;
+}
+
+html select,
+html select option {
+  scrollbar-color: #cbd5e1 #f3f4f6;
+}
+
+html ::-webkit-scrollbar {
+  width: 12px;
+  background-color: #f3f4f6;
+}
+
+html ::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 6px;
+  border: 2px solid #f3f4f6;
+}
+
+html select::-webkit-scrollbar {
+  background-color: #f3f4f6;
+}
+
+html select::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border: 2px solid #f3f4f6;
+}
+
+html.dark {
+  scrollbar-color: #1b222c #000000;
+}
+
+html.dark select,
+html.dark select option {
+  scrollbar-color: #1b222c #000000;
+}
+
+html.dark ::-webkit-scrollbar {
+  width: 12px;
+  background-color: #000000;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background-color: #1b222c;
+  border-radius: 6px;
+  border: 2px solid #000000;
+}
+
+html.dark select::-webkit-scrollbar {
+  background-color: #000000;
+}
+
+html.dark select::-webkit-scrollbar-thumb {
+  background-color: #1b222c;
+  border: 2px solid #000000;
+}
+
+body {
+  @apply antialiased min-h-screen;
+  background-color: #f3f4f6;
+  color: #111827;
+  padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom);
+}
+
+html.dark body {
+  background-color: #000000;
+  color: #fff;
+}
+
+/* Light mode overrides for common patterns (no .dark) */
+html:not(.dark) [class*="text-white"] {
+  color: #374151;
+}
+html:not(.dark) .text-white\/70,
+html:not(.dark) .text-white\/80 {
+  color: #6b7280;
+}
+html:not(.dark) .text-white\/60,
+html:not(.dark) .text-white\/50 {
+  color: #9ca3af;
+}
+html:not(.dark) .bg-white\/5,
+html:not(.dark) .bg-white\/10 {
+  background-color: rgba(0, 0, 0, 0.05);
+}
+html:not(.dark) .border-white\/10,
+html:not(.dark) .border-white\/20,
+html:not(.dark) .border-white\/15,
+html:not(.dark) .border-white\/30 {
+  border-color: rgba(0, 0, 0, 0.12);
+}
+html:not(.dark) .bg-black\/20,
+html:not(.dark) .bg-black\/40 {
+  background-color: rgba(0, 0, 0, 0.06);
+}
+html:not(.dark) .placeholder-white\/40::placeholder {
+  color: #9ca3af;
+}
+
+/* Large touch targets for EMS use */
+button, a[role="button"], .touch-target {
+  min-height: 44px;
+  min-width: 44px;
+}

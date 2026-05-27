@@ -1,0 +1,1321 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  routER – EMS routing backend (Cognito + API Gateway + Lambda + RDS PostgreSQL)
+
+# ============================================================
+# Parameters
+# ============================================================
+
+Parameters:
+  AllowedCorsOrigin:
+    Type: String
+    Default: "http://localhost:5174"
+    Description: Frontend origin allowed by CORS (set to production app domain).
+
+  WebAppUrl:
+    Type: String
+    Default: "https://main.d3qqhkefj1toys.amplifyapp.com"
+    Description: Base URL for the web app (used in invite emails).
+
+  MobileScheme:
+    Type: String
+    Default: routerapp
+    Description: Deep-link URI scheme for the mobile app (used in driver invite emails).
+
+  InviteFromEmail:
+    Type: String
+    Default: "no-reply@routerems.com" #changed this
+    Description: SES verified sender email address used for invitation emails.
+
+  SesVerifiedDomain:
+    Type: String
+    Default: "routerems.com"
+    Description: The SES verified domain identity (used for Cognito verification emails).
+
+  SendInviteEmail:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      When "true", contract/invite flows call SES (requires verified identity + network path to SES).
+      Keep "false" until SES is set up so keys are created without sending mail.
+
+  EnableCognitoGroupSync:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      When "true", Auth Lambda calls Cognito AdminListGroupsForUser / AdminAddUserToGroup on register
+      and /auth/me. Requires cognito-idp API reachability from the VPC (NAT or interface endpoint).
+
+  VpcCidr:
+    Type: String
+    Default: 10.40.0.0/16
+    Description: CIDR block for routER VPC.
+
+  PublicSubnetACidr:
+    Type: String
+    Default: 10.40.0.0/24
+
+  PublicSubnetBCidr:
+    Type: String
+    Default: 10.40.1.0/24
+
+  PrivateAppSubnetACidr:
+    Type: String
+    Default: 10.40.10.0/24
+
+  PrivateDataSubnetBCidr:
+    Type: String
+    Default: 10.40.11.0/24
+
+  # Interface VPC endpoints for cognito-idp are not available in every AZ.
+  # Run: aws ec2 describe-vpc-endpoint-services --service-names com.amazonaws.<region>.cognito-idp
+  # and pick two distinct zones from AvailabilityZones before first deploy in a new region.
+  PrivateCognitoVpceSubnet1Cidr:
+    Type: String
+    Default: 10.40.12.0/24
+    Description: Private subnet CIDR for Cognito VPC endpoint ENI (AZ 1).
+
+  PrivateCognitoVpceSubnet2Cidr:
+    Type: String
+    Default: 10.40.13.0/24
+    Description: Private subnet CIDR for Cognito VPC endpoint ENI (AZ 2).
+
+  CognitoVpceSubnetAz1:
+    Type: String
+    Default: us-east-1b
+    Description: Availability zone for PrivateCognitoVpceSubnet1 (must support cognito-idp endpoint).
+
+  CognitoVpceSubnetAz2:
+    Type: String
+    Default: us-east-1c
+    Description: Availability zone for PrivateCognitoVpceSubnet2 (must support cognito-idp endpoint).
+
+  DBName:
+    Type: String
+    Default: routerDB
+    AllowedPattern: "[a-zA-Z][a-zA-Z0-9]*"
+    MaxLength: 63
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: Smallest Graviton Postgres instance (free-tier eligible)
+
+  EnableBastion:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Create a small EC2 in a public subnet with SSM (no SSH key) so you can run psql and apply db/init.sql.
+
+  BastionInstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 type for the bastion (t3.micro is x86 and widely available).
+
+# ============================================================
+# Conditions
+# ============================================================
+
+Conditions:
+  BastionEnabled: !Equals [!Ref EnableBastion, "true"]
+
+# ============================================================
+# Globals
+# ============================================================
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 30
+    MemorySize: 256
+    Architectures: [arm64]
+    VpcConfig:
+      SecurityGroupIds:
+        - !Ref LambdaSecurityGroup
+      SubnetIds:
+        - !Ref PrivateAppSubnetA
+        - !Ref PrivateDataSubnetB
+    Environment:
+      Variables:
+        DB_HOST: !GetAtt DBInstance.Endpoint.Address
+        DB_PORT: !GetAtt DBInstance.Endpoint.Port
+        DB_NAME: !Ref DBName
+        DB_USERNAME: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:username}}"
+        DB_PASSWORD: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:password}}"
+        DB_SSL_REQUIRED: "true"
+        COGNITO_USER_POOL_ID: !Ref CognitoUserPool
+        COGNITO_CLIENT_ID: !Ref CognitoUserPoolClient
+        WEB_APP_URL: !Ref WebAppUrl
+        MOBILE_SCHEME: !Ref MobileScheme
+        INVITE_FROM_EMAIL: !Ref InviteFromEmail
+        SEND_INVITE_EMAIL: !Ref SendInviteEmail
+        ENABLE_COGNITO_GROUP_SYNC: !Ref EnableCognitoGroupSync
+        ROUTE_CALCULATOR_NAME: !Ref RouteCalculator
+
+# ============================================================
+# Resources
+# ============================================================
+
+Resources:
+
+  # ----------------------------------------------------------
+  # API Gateway (REST)
+  # ----------------------------------------------------------
+
+  RouterApi:
+    Type: AWS::Serverless::Api
+    DependsOn:
+      - ApiGatewayAccount
+    Properties:
+      Name: routER-prod
+      StageName: prod
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'https://www.routerems.com'"
+        AllowCredentials: "'true'"
+      TracingEnabled: true
+      MethodSettings:
+        - HttpMethod: "*"
+          ResourcePath: "/*"
+          MetricsEnabled: true
+          LoggingLevel: INFO
+          DataTraceEnabled: false
+          ThrottlingBurstLimit: 100
+          ThrottlingRateLimit: 50
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.resourcePath","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength","integrationError":"$context.integrationErrorMessage"}
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt CognitoUserPool.Arn
+
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs
+
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  # ----------------------------------------------------------
+  # Cognito
+  # ----------------------------------------------------------
+
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: routER-prod
+      DeletionProtection: ACTIVE
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      MfaConfiguration: "OFF"
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: true
+      LambdaConfig:
+        CustomMessage: !GetAtt CognitoTriggerFunction.Arn
+      EmailConfiguration:
+        EmailSendingAccount: DEVELOPER
+        From: !Ref InviteFromEmail
+        SourceArn: !Sub "arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesVerifiedDomain}"
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: routER-prod-app
+      UserPoolId: !Ref CognitoUserPool
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  # ----------------------------------------------------------
+  # Cognito User Groups (used as immutable user types)
+  # ----------------------------------------------------------
+
+  CognitoGroupAdmin:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admin
+      Description: "routER role: admin"
+      UserPoolId: !Ref CognitoUserPool
+
+  CognitoGroupManager:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: manager
+      Description: "routER role: manager"
+      UserPoolId: !Ref CognitoUserPool
+
+  CognitoGroupDriver:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: driver
+      Description: "routER role: driver"
+      UserPoolId: !Ref CognitoUserPool
+
+  CognitoGroupHospital:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: hospital
+      Description: "routER role: hospital"
+      UserPoolId: !Ref CognitoUserPool
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/apigateway/routER-prod-access
+      RetentionInDays: 90
+      KmsKeyId: !Ref AWS::NoValue
+
+  # ----------------------------------------------------------
+  # Networking (created by stack)
+  # ----------------------------------------------------------
+
+  RouterVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: routER-prod-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  VpcIgwAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref RouterVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref RouterVPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Ref PublicSubnetACidr
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: routER-prod-public-a
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref RouterVPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Ref PublicSubnetBCidr
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: routER-prod-public-b
+
+  PrivateAppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref RouterVPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Ref PrivateAppSubnetACidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: routER-prod-private-app-a
+
+  PrivateDataSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref RouterVPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Ref PrivateDataSubnetBCidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: routER-prod-private-data-b
+
+  # Subnets reserved for Cognito interface endpoint ENIs only (supported AZs only).
+  PrivateCognitoVpceSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref RouterVPC
+      AvailabilityZone: !Ref CognitoVpceSubnetAz1
+      CidrBlock: !Ref PrivateCognitoVpceSubnet1Cidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: routER-prod-private-cognito-vpce-1
+
+  PrivateCognitoVpceSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref RouterVPC
+      AvailabilityZone: !Ref CognitoVpceSubnetAz2
+      CidrBlock: !Ref PrivateCognitoVpceSubnet2Cidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: routER-prod-private-cognito-vpce-2
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref RouterVPC
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcIgwAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref RouterVPC
+
+  PrivateAppSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateDataSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateDataSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateCognitoVpceSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateCognitoVpceSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateCognitoVpceSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateCognitoVpceSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ----------------------------------------------------------
+  # Security Groups
+  # ----------------------------------------------------------
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER Lambda functions
+      VpcId: !Ref RouterVPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref VpcCidr
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: !Ref VpcCidr
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: !Ref VpcCidr
+
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER RDS - allow Lambda on 5432
+      VpcId: !Ref RouterVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+  # -- SES VPC Endpoint + scoped security groups ---------------
+  # Allows AdminFunction (and only AdminFunction) to call the SES API
+  # from private subnets without a NAT Gateway.
+
+  SesVpceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER SES VPC endpoint ENIs
+      VpcId: !Ref RouterVPC
+
+  SesEgressSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER admin Lambda - egress to SES VPC endpoint only
+      VpcId: !Ref RouterVPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          DestinationSecurityGroupId: !Ref SesVpceSecurityGroup
+
+  SesVpceIngressFromAdmin:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SesVpceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref SesEgressSecurityGroup
+
+  SesApiVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref RouterVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.email
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateAppSubnetA
+        - !Ref PrivateDataSubnetB
+      SecurityGroupIds:
+        - !Ref SesVpceSecurityGroup
+
+  # -- Cognito-IDP VPC Endpoint + scoped security groups -------
+  # Allows AuthFunction to call Cognito Admin APIs from private
+  # subnets without requiring a NAT Gateway.
+
+  CognitoVpceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER Cognito IDP VPC endpoint ENIs
+      VpcId: !Ref RouterVPC
+
+  CognitoEgressSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER auth Lambda - egress to Cognito endpoint only
+      VpcId: !Ref RouterVPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          DestinationSecurityGroupId: !Ref CognitoVpceSecurityGroup
+
+  CognitoVpceIngressFromAuth:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref CognitoVpceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref CognitoEgressSecurityGroup
+
+  CognitoIdpVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref RouterVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.cognito-idp
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateCognitoVpceSubnet1
+        - !Ref PrivateCognitoVpceSubnet2
+      SecurityGroupIds:
+        - !Ref CognitoVpceSecurityGroup
+
+  LocationVpceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER Location VPC endpoint ENIs
+      VpcId: !Ref RouterVPC
+
+  LocationEgressSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER routing Lambda - egress to Location VPC endpoint only
+      VpcId: !Ref RouterVPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          DestinationSecurityGroupId: !Ref LocationVpceSecurityGroup
+
+  LocationVpceIngressFromRouting:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref LocationVpceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref LocationEgressSecurityGroup
+
+  LocationApiVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref RouterVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.geo.routes
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateAppSubnetA
+        - !Ref PrivateDataSubnetB
+      SecurityGroupIds:
+        - !Ref LocationVpceSecurityGroup
+
+  BastionSecurityGroup:
+    Condition: BastionEnabled
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: routER bastion - SSM Session Manager + psql to RDS
+      VpcId: !Ref RouterVPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref VpcCidr
+      Tags:
+        - Key: Name
+          Value: routER-prod-bastion
+
+  DBSecurityGroupIngressFromBastion:
+    Condition: BastionEnabled
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DBSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref BastionSecurityGroup
+
+  BastionRole:
+    Condition: BastionEnabled
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: RoutERReadDbSecret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecret
+      Tags:
+        - Key: Name
+          Value: routER-prod-bastion
+
+  BastionInstanceProfile:
+    Condition: BastionEnabled
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref BastionRole
+
+  BastionInstance:
+    Condition: BastionEnabled
+    Type: AWS::EC2::Instance
+    DependsOn: VpcIgwAttachment
+    Properties:
+      InstanceType: !Ref BastionInstanceType
+      SubnetId: !Ref PublicSubnetA
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      ImageId: !Sub "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+      IamInstanceProfile: !Ref BastionInstanceProfile
+      UserData: !Base64 |
+        #!/bin/bash
+        set -eux
+        dnf install -y postgresql15 awscli jq
+      Tags:
+        - Key: Name
+          Value: routER-prod-bastion
+
+  # ----------------------------------------------------------
+  # RDS PostgreSQL
+  # ----------------------------------------------------------
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: routER subnets
+      SubnetIds:
+        - !Ref PrivateAppSubnetA
+        - !Ref PrivateDataSubnetB
+
+  DBParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: postgres16
+      Description: routER postgres params
+      Parameters:
+        rds.force_ssl: "1"
+
+  DBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: routER-prod-db
+      Description: RDS master credentials for routER
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"postgres"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: "\"@/\\"
+
+  DBInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: router-prod
+      Engine: postgres
+      EngineVersion: "16.6"
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: 20
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: !Ref DBName
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      DBParameterGroupName: !Ref DBParameterGroup
+      VPCSecurityGroups:
+        - !Ref DBSecurityGroup
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 30
+      MultiAZ: false
+      AutoMinorVersionUpgrade: true
+      EnablePerformanceInsights: true
+      PerformanceInsightsRetentionPeriod: 7
+      DeletionProtection: true
+
+  # ----------------------------------------------------------
+  # Amazon Location Service
+  # ----------------------------------------------------------
+
+  RouteCalculator:
+    Type: AWS::Location::RouteCalculator
+    Properties:
+      CalculatorName: !Sub ${AWS::StackName}-calculator
+      DataSource: Here
+      PricingPlan: RequestBasedUsage
+
+  ApiWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: routER-prod-api-waf
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: routerApiWebAcl
+      Rules:
+        - Name: AWSManagedCommonRules
+          Priority: 0
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: awsManagedCommonRules
+        - Name: RateLimitPerIp
+          Priority: 1
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: 2000
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: rateLimitPerIp
+
+  ApiWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    DependsOn: RouterApiprodStage
+    Properties:
+      WebACLArn: !GetAtt ApiWebAcl.Arn
+      ResourceArn: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${RouterApi}/stages/prod
+
+  # ----------------------------------------------------------
+  # Lambda Functions
+  # ----------------------------------------------------------
+
+  # ---- Cognito CustomMessage Trigger ----
+
+  CognitoTriggerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: routER-prod-cognito-trigger
+      CodeUri: api/
+      Handler: src/handlers/cognitoTrigger.handler
+      Description: Cognito CustomMessage trigger – verification emails only
+      Policies:
+        - VPCAccessPolicy: {}
+      Environment:
+        Variables:
+          # Override globals to break circular dep: Pool → TriggerPermission → TriggerFn → Pool
+          COGNITO_USER_POOL_ID: "N/A"
+          COGNITO_CLIENT_ID: "N/A"
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/cognitoTrigger.ts
+        External:
+          - pg-native
+
+  CognitoTriggerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt CognitoTriggerFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt CognitoUserPool.Arn
+
+  # ---- Auth ----
+
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: routER-prod-auth
+      CodeUri: api/
+      Handler: src/handlers/auth.handler
+      Description: Auth bootstrap – validate keys, register, profile
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+          - !Ref CognitoEgressSecurityGroup
+        SubnetIds:
+          - !Ref PrivateAppSubnetA
+          - !Ref PrivateDataSubnetB
+      Policies:
+        - VPCAccessPolicy: {}
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminAddUserToGroup
+                - cognito-idp:AdminListGroupsForUser
+              Resource: !GetAtt CognitoUserPool.Arn
+      Events:
+        Health:
+          Type: Api
+          Properties:
+            Path: /health
+            Method: GET
+            RestApiId: !Ref RouterApi
+            Auth:
+              Authorizer: NONE
+        HealthDatabase:
+          Type: Api
+          Properties:
+            Path: /health/database
+            Method: GET
+            RestApiId: !Ref RouterApi
+            Auth:
+              Authorizer: NONE
+        ValidateKey:
+          Type: Api
+          Properties:
+            Path: /auth/validate-key
+            Method: POST
+            RestApiId: !Ref RouterApi
+            Auth:
+              Authorizer: NONE
+        Register:
+          Type: Api
+          Properties:
+            Path: /auth/register
+            Method: POST
+            RestApiId: !Ref RouterApi
+        Me:
+          Type: Api
+          Properties:
+            Path: /auth/me
+            Method: GET
+            RestApiId: !Ref RouterApi
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/auth.ts
+        External:
+          - pg-native
+
+  # ---- Hospitals / Specialties / Diversion ----
+
+  HospitalsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: routER-prod-hospitals
+      CodeUri: api/
+      Handler: src/handlers/hospitals.handler
+      Description: Hospitals, specialties, diversion, nearby, route-derived load
+      Policies:
+        - VPCAccessPolicy: {}
+      Events:
+        ListHospitals:
+          Type: Api
+          Properties:
+            Path: /hospitals
+            Method: GET
+            RestApiId: !Ref RouterApi
+        GetHospital:
+          Type: Api
+          Properties:
+            Path: /hospitals/{id}
+            Method: GET
+            RestApiId: !Ref RouterApi
+        NearbyHospitals:
+          Type: Api
+          Properties:
+            Path: /hospitals/nearby
+            Method: GET
+            RestApiId: !Ref RouterApi
+        GetSpecialties:
+          Type: Api
+          Properties:
+            Path: /hospitals/{id}/specialties
+            Method: GET
+            RestApiId: !Ref RouterApi
+        UpdateSpecialty:
+          Type: Api
+          Properties:
+            Path: /hospitals/{id}/specialties/{key}
+            Method: PUT
+            RestApiId: !Ref RouterApi
+        GetLoad:
+          Type: Api
+          Properties:
+            Path: /hospitals/{id}/load
+            Method: GET
+            RestApiId: !Ref RouterApi
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/hospitals.ts
+        External:
+          - pg-native
+
+  # ---- Hospital Wall Time Decay (scheduled) ----
+
+  HospitalWallTimeDecayFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: routER-prod-hospital-wall-time-decay
+      CodeUri: api/
+      Handler: src/handlers/hospitalWallTimeDecay.handler
+      Description: Scheduled decay of hospital wall times toward seed baselines
+      Policies:
+        - VPCAccessPolicy: {}
+      Events:
+        EveryMinute:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            Enabled: true
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/hospitalWallTimeDecay.ts
+        External:
+          - pg-native
+
+  # ---- Routing / Routes / Suggestions ----
+
+  RoutingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: routER-prod-routing
+      CodeUri: api/
+      Handler: src/handlers/routing.handler
+      Description: Route lifecycle, suggestions, navigation history
+      Policies:
+        - VPCAccessPolicy: {}
+        - Statement:
+            - Effect: Allow
+              Action:
+                - geo:CalculateRouteMatrix
+              Resource: !GetAtt RouteCalculator.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+          - !Ref LocationEgressSecurityGroup
+        SubnetIds:
+          - !Ref PrivateAppSubnetA
+          - !Ref PrivateDataSubnetB
+      Events:
+        CreateRoute:
+          Type: Api
+          Properties:
+            Path: /routes
+            Method: POST
+            RestApiId: !Ref RouterApi
+        GetRoute:
+          Type: Api
+          Properties:
+            Path: /routes/{id}
+            Method: GET
+            RestApiId: !Ref RouterApi
+        UpdateRoute:
+          Type: Api
+          Properties:
+            Path: /routes/{id}
+            Method: PUT
+            RestApiId: !Ref RouterApi
+        DeleteRoute:
+          Type: Api
+          Properties:
+            Path: /routes/{id}
+            Method: DELETE
+            RestApiId: !Ref RouterApi
+        GetSuggestions:
+          Type: Api
+          Properties:
+            Path: /routes/{id}/suggestions
+            Method: GET
+            RestApiId: !Ref RouterApi
+        GetLatestSuggestions:
+          Type: Api
+          Properties:
+            Path: /routes/suggestions/latest
+            Method: GET
+            RestApiId: !Ref RouterApi
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/routing.ts
+        External:
+          - pg-native
+
+  # ---- Shifts ----
+
+  ShiftsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: routER-prod-shifts
+      CodeUri: api/
+      Handler: src/handlers/shifts.handler
+      Description: Shift start / end lifecycle
+      Policies:
+        - VPCAccessPolicy: {}
+      Events:
+        CreateShift:
+          Type: Api
+          Properties:
+            Path: /shifts
+            Method: POST
+            RestApiId: !Ref RouterApi
+        ListShifts:
+          Type: Api
+          Properties:
+            Path: /shifts
+            Method: GET
+            RestApiId: !Ref RouterApi
+        ActiveShift:
+          Type: Api
+          Properties:
+            Path: /shifts/active
+            Method: GET
+            RestApiId: !Ref RouterApi
+        GetShift:
+          Type: Api
+          Properties:
+            Path: /shifts/{id}
+            Method: GET
+            RestApiId: !Ref RouterApi
+        EndShift:
+          Type: Api
+          Properties:
+            Path: /shifts/{id}
+            Method: PUT
+            RestApiId: !Ref RouterApi
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/shifts.ts
+        External:
+          - pg-native
+
+  # ---- Admin (contracts, users, ambulances) ----
+
+  AdminFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: routER-prod-admin
+      CodeUri: api/
+      Handler: src/handlers/admin.handler
+      Description: Contracts, users, ambulances CRUD (admin / manager)
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+          - !Ref SesEgressSecurityGroup
+          - !Ref CognitoEgressSecurityGroup
+        SubnetIds:
+          - !Ref PrivateAppSubnetA
+          - !Ref PrivateDataSubnetB
+      Policies:
+        - VPCAccessPolicy: {}
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: "*"
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminDeleteUser
+              Resource: !GetAtt CognitoUserPool.Arn
+      Events:
+        ListDbTables:
+          Type: Api
+          Properties:
+            Path: /admin/db/tables
+            Method: GET
+            RestApiId: !Ref RouterApi
+        GetDbTablePreview:
+          Type: Api
+          Properties:
+            Path: /admin/db/tables/{name}
+            Method: GET
+            RestApiId: !Ref RouterApi
+        ListContracts:
+          Type: Api
+          Properties:
+            Path: /contracts
+            Method: GET
+            RestApiId: !Ref RouterApi
+        CreateContract:
+          Type: Api
+          Properties:
+            Path: /contracts
+            Method: POST
+            RestApiId: !Ref RouterApi
+        GetContract:
+          Type: Api
+          Properties:
+            Path: /contracts/{id}
+            Method: GET
+            RestApiId: !Ref RouterApi
+        UpdateContract:
+          Type: Api
+          Properties:
+            Path: /contracts/{id}
+            Method: PUT
+            RestApiId: !Ref RouterApi
+        InviteUser:
+          Type: Api
+          Properties:
+            Path: /contracts/{id}/invite
+            Method: POST
+            RestApiId: !Ref RouterApi
+        ListPendingInvites:
+          Type: Api
+          Properties:
+            Path: /contracts/{id}/invites
+            Method: GET
+            RestApiId: !Ref RouterApi
+        RevokeInvite:
+          Type: Api
+          Properties:
+            Path: /contracts/{id}/invites
+            Method: DELETE
+            RestApiId: !Ref RouterApi
+        ListUsers:
+          Type: Api
+          Properties:
+            Path: /users
+            Method: GET
+            RestApiId: !Ref RouterApi
+        GetUser:
+          Type: Api
+          Properties:
+            Path: /users/{id}
+            Method: GET
+            RestApiId: !Ref RouterApi
+        GetUserShiftMap:
+          Type: Api
+          Properties:
+            Path: /users/{id}/shift-map
+            Method: GET
+            RestApiId: !Ref RouterApi
+        DeleteUser:
+          Type: Api
+          Properties:
+            Path: /users/{id}
+            Method: DELETE
+            RestApiId: !Ref RouterApi
+        ListAmbulances:
+          Type: Api
+          Properties:
+            Path: /ambulances
+            Method: GET
+            RestApiId: !Ref RouterApi
+        CreateAmbulance:
+          Type: Api
+          Properties:
+            Path: /ambulances
+            Method: POST
+            RestApiId: !Ref RouterApi
+        UpdateAmbulance:
+          Type: Api
+          Properties:
+            Path: /ambulances/{id}
+            Method: PUT
+            RestApiId: !Ref RouterApi
+        PostTelemetry:
+          Type: Api
+          Properties:
+            Path: /ambulances/{id}/telemetry
+            Method: POST
+            RestApiId: !Ref RouterApi
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/admin.ts
+        External:
+          - pg-native
+
+# ============================================================
+# Outputs
+# ============================================================
+
+Outputs:
+  ApiBaseUrl:
+    Description: API Gateway base URL
+    Value: !Sub https://${RouterApi}.execute-api.${AWS::Region}.amazonaws.com/prod
+
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID (for Expo EXPO_PUBLIC_COGNITO_USER_POOL_ID)
+    Value: !Ref CognitoUserPool
+
+  CognitoClientId:
+    Description: Cognito App Client ID (for Expo EXPO_PUBLIC_COGNITO_CLIENT_ID)
+    Value: !Ref CognitoUserPoolClient
+
+  DBEndpoint:
+    Description: RDS endpoint (for bastion / tunnel access)
+    Value: !GetAtt DBInstance.Endpoint.Address
+
+  DBSecretArn:
+    Description: Secrets Manager ARN for DB credentials
+    Value: !Ref DBSecret
+
+  VpcId:
+    Description: Created VPC ID
+    Value: !Ref RouterVPC
+
+  PrivateSubnetAId:
+    Description: Private app subnet A
+    Value: !Ref PrivateAppSubnetA
+
+  PrivateSubnetBId:
+    Description: Private data subnet B
+    Value: !Ref PrivateDataSubnetB
+
+  BastionInstanceId:
+    Condition: BastionEnabled
+    Description: >
+      Use AWS Systems Manager Session Manager to open a shell (no SSH key). Then run psql against DBEndpoint.
+    Value: !Ref BastionInstance
+
+  PublicSubnetAId:
+    Description: Public subnet A (bastion lives here when EnableBastion is true)
+    Value: !Ref PublicSubnetA

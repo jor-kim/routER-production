@@ -1,0 +1,23 @@
+**/node_modules/
+**/.expo/
+**/dist/
+**/web-build/
+**/npm-debug.*
+
+# Mobile / signing artifacts
+**/*.jks
+**/*.p8
+**/*.p12
+**/*.key
+**/*.mobileprovision
+**/*.orig.*
+**/play-service-account.json
+
+# OS / logs
+**/.DS_Store
+**/*.log
+
+# AWS/SAM build outputs & caches
+AWS_Infrastructure/**/.aws-sam/
+AWS_Infrastructure/**/__pycache__/
+AWS_Infrastructure/**/.pytest_cache/
